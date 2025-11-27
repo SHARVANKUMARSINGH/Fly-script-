@@ -1,0 +1,353 @@
+local service = "13412"
+local secret = "e6bf9679-a9b5-48bb-87f4-4aad0aca5e3d"
+
+local useNonce = true
+-- Local function to show chat message, kept for non-GUI errors/debugging
+local onMessage = function(message) game:GetService("StarterGui"):SetCore("ChatMakeSystemMessage",{Text=message}) end
+
+repeat task.wait() until game:IsLoaded()
+repeat task.wait() until game.Players.LocalPlayer and game.Players.LocalPlayer:FindFirstChild("PlayerGui")
+
+-- robust request/clipboard detection
+local fSetClipboard = setclipboard or toclipboard
+local fRequest = request or http_request or http and http.request or syn and syn.request or http_request -- tries several common names
+local fStringChar, fToString, fStringSub, fOsTime, fMathRandom, fMathFloor, fGetHwid =
+    string.char, tostring, string.sub, os.time, math.random, math.floor,
+    (gethwid or function() return game:GetService("Players").LocalPlayer.UserId end)
+
+local requestSending = false
+local cachedLink, cachedTime = "",0
+local HttpService = game:GetService("HttpService")
+
+function lEncode(d) return HttpService:JSONEncode(d) end
+function lDecode(d) return HttpService:JSONDecode(d) end
+
+local function lDigest(input)
+    local s=tostring(input)
+    local h={}
+    for i=1,#s do table.insert(h,string.byte(s,i)) end
+    local o=""
+    for _,b in ipairs(h) do o=o..string.format("%02x",b) end
+    return o
+end
+
+local host = "https://api.platoboost.app"
+-- Connectivity check to confirm host is reachable
+local successOK, hostResponse = pcall(function()
+    return fRequest({
+        Url = host.."/public/connectivity",
+        Method = "GET"
+    })
+end)
+
+if not successOK or not hostResponse or (hostResponse.StatusCode ~= 200 and hostResponse.StatusCode ~= 429) then
+    host = "https://api.platoboost.app" -- Default fallback
+end
+
+function cacheLink()
+    if cachedTime + 600 < fOsTime() then
+        local response
+        local ok, res = pcall(function()
+            return fRequest({
+                Url = host.."/public/start",
+                Method="POST",
+                Body = lEncode({
+                    service=service,
+                    identifier=lDigest(fGetHwid())
+                }),
+                Headers={["Content-Type"]="application/json"}
+            })
+        end)
+        response = ok and res or nil
+
+        if response and response.StatusCode == 200 then
+            local decoded = lDecode(response.Body)
+            if decoded.success then
+                cachedLink = decoded.data.url
+                cachedTime = fOsTime()
+                return true, cachedLink
+            else
+                onMessage(decoded.message)
+                return false, decoded.message
+            end
+        elseif response and response.StatusCode == 429 then
+            local msg = "you are being rate limited, please wait 20 seconds and try again."
+            onMessage(msg)
+            return false, msg
+        end
+
+        local msg = "Failed to cache link."
+        onMessage(msg)
+        return false, msg
+    else
+        return true, cachedLink
+    end
+end
+
+cacheLink()
+
+local function generateNonce()
+    local s=""
+    for _=1,16 do
+        s = s .. fStringChar(fMathFloor(fMathRandom()*(122-97+1))+97)
+    end
+    return s
+end
+
+for _=1,5 do
+    local n = generateNonce()
+    task.wait(0.2)
+    if generateNonce() == n then
+        local msg = "platoboost nonce error."
+        onMessage(msg)
+        error(msg)
+    end
+end
+
+local function copyLink()
+    local success, link = cacheLink()
+    if success and fSetClipboard then
+        fSetClipboard(link)
+    end
+end
+
+-- Function to handle displaying messages in the GUI (NEW)
+local function updateStatusLabel(label, message, color)
+    label.Text = message
+    label.TextColor3 = color
+    task.delay(5, function()
+        -- Reset the label text back to a placeholder or blank after a delay
+        if label.Text == message then
+            label.Text = "" -- Set to blank after displaying
+            label.TextColor3 = Color3.new(1, 1, 1)
+        end
+    end)
+end
+
+-- Modified redeemKey to update the GUI status label (MODIFIED)
+local function redeemKey(key, statusLabel)
+    local nonce = generateNonce()
+    local endpoint = host.."/public/redeem/"..fToString(service)
+
+    local body = { identifier = lDigest(fGetHwid()), key = key }
+    if useNonce then body.nonce = nonce end
+
+    local response
+    local ok, res = pcall(function()
+        return fRequest({
+            Url = endpoint,
+            Method = "POST",
+            Body = lEncode(body),
+            Headers = { ["Content-Type"] = "application/json" }
+        })
+    end)
+    response = ok and res or nil
+
+    if response and response.StatusCode == 200 then
+        local decoded = lDecode(response.Body)
+        if decoded.success then
+            if decoded.data.valid then
+                if useNonce then
+                    if decoded.data.hash == lDigest("true" .. "-" .. nonce .. "-" .. secret) then
+                        return true
+                    else
+                        updateStatusLabel(statusLabel, "Failed to verify integrity.", Color3.fromRGB(255, 0, 0))
+                        return false
+                    end
+                else
+                    return true
+                end
+            else
+                updateStatusLabel(statusLabel, "Key is invalid.", Color3.fromRGB(255, 0, 0))
+                return false
+            end
+        else
+            updateStatusLabel(statusLabel, decoded.message, Color3.fromRGB(255, 0, 0))
+            return false
+        end
+    elseif response and response.StatusCode == 429 then
+        updateStatusLabel(statusLabel, "Rate limited, wait 20s.", Color3.fromRGB(255, 165, 0))
+        return false
+    else
+        updateStatusLabel(statusLabel, "Server error, try later.", Color3.fromRGB(255, 0, 0))
+        return false
+    end
+end
+
+-- Modified verifyKey to update the GUI status label (MODIFIED)
+local function verifyKey(key, statusLabel)
+    if requestSending then
+        updateStatusLabel(statusLabel, "Request already sending.", Color3.fromRGB(255, 165, 0))
+        return false
+    else
+        requestSending = true
+    end
+
+    local nonce = generateNonce()
+    local endpoint = host .. "/public/whitelist/" .. fToString(service) .. "?identifier=" .. lDigest(fGetHwid()) .. "&key=" .. key
+    if useNonce then endpoint = endpoint .. "&nonce=" .. nonce end
+
+    local response
+    local ok, res = pcall(function()
+        return fRequest({ Url = endpoint, Method = "GET" })
+    end)
+    response = ok and res or nil
+    requestSending = false
+
+    if response and response.StatusCode == 200 then
+        local decoded = lDecode(response.Body)
+        if decoded.success then
+            if decoded.data.valid then
+                updateStatusLabel(statusLabel, "Success!", Color3.fromRGB(0, 255, 0))
+                return true
+            else
+                if fStringSub(key,1,4) == "FREE_" then
+                    return redeemKey(key, statusLabel)
+                else
+                    updateStatusLabel(statusLabel, "Key is invalid.", Color3.fromRGB(255, 0, 0))
+                    return false
+                end
+            end
+        else
+            updateStatusLabel(statusLabel, decoded.message, Color3.fromRGB(255, 0, 0))
+            return false
+        end
+    elseif response and response.StatusCode == 429 then
+        updateStatusLabel(statusLabel, "Rate limited, wait 20s.", Color3.fromRGB(255, 165, 0))
+        return false
+    else
+        updateStatusLabel(statusLabel, "Server error, try later.", Color3.fromRGB(255, 0, 0))
+        return false
+    end
+end
+
+-- GUI Setup (MODIFIED)
+task.spawn(function()
+    local ScreenGui = Instance.new("ScreenGui")
+    local Frame = Instance.new("Frame")
+    local Topbar = Instance.new("Frame")
+    local Exit = Instance.new("TextButton")
+    local minimize = Instance.new("TextButton")
+    local Frame_2 = Instance.new("Frame")
+    local Getkey = Instance.new("TextButton")
+    local Checkkey = Instance.new("TextButton")
+    local TextBox = Instance.new("TextBox")
+    local TextLabel = Instance.new("TextLabel")
+    local StatusLabel = Instance.new("TextLabel") -- NEW: Status Label for feedback
+
+    ScreenGui.Parent = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+    ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    Frame.Parent = ScreenGui
+    Frame.Size = UDim2.new(0,359,0,217)
+    Frame.Position = UDim2.new(0.3,0,0.3,0)
+    Frame.BackgroundColor3 = Color3.fromRGB(76,76,76)
+    Frame.Active = true
+    Frame.Draggable = true 
+
+    Topbar.Parent = Frame
+    Topbar.Size = UDim2.new(1,0,0,27)
+    Topbar.BackgroundColor3 = Color3.new(0,0,0)
+
+    Exit.Parent = Topbar
+    Exit.Position = UDim2.new(0.9,0,0.1,0)
+    Exit.Size = UDim2.new(0,25,0,20)
+    Exit.Text="X"
+    Exit.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    Exit.TextColor3 = Color3.new(1, 1, 1)
+
+    minimize.Parent = Topbar
+    minimize.Position = UDim2.new(0.8,0,0.1,0)
+    minimize.Size = UDim2.new(0,25,0,20)
+    minimize.Text="-"
+    minimize.BackgroundColor3 = Color3.fromRGB(255, 165, 0)
+    minimize.TextColor3 = Color3.new(1, 1, 1)
+
+    Frame_2.Parent = Frame
+    Frame_2.Position = UDim2.new(0,0,0.12,0)
+    Frame_2.Size = UDim2.new(1,0,0.88,0)
+    Frame_2.BackgroundTransparency=1
+
+    Getkey.Parent = Frame_2
+    Getkey.Text="Get Key (Copy Link)"
+    Getkey.Position=UDim2.new(0.32,0,0.52,0)
+    Getkey.Size=UDim2.new(0,130,0,32)
+    Getkey.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    Getkey.TextColor3 = Color3.new(1, 1, 1)
+
+    Checkkey.Parent = Frame_2
+    Checkkey.Text="Check Key"
+    Checkkey.Position=UDim2.new(0.32,0,0.77,0)
+    Checkkey.Size=UDim2.new(0,130,0,32)
+    Checkkey.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    Checkkey.TextColor3 = Color3.new(1, 1, 1)
+
+    TextBox.Parent=Frame_2
+    TextBox.Position=UDim2.new(0.08,0,0.14,0)
+    TextBox.Size=UDim2.new(0,304,0,42)
+    TextBox.BackgroundTransparency=0.6
+    TextBox.TextEditable = true
+    TextBox.Text=""
+
+    TextLabel.Parent=Frame_2
+    TextLabel.Position=UDim2.new(0.08,0,0.14,0)
+    TextLabel.Size=UDim2.new(0,304,0,42)
+    TextLabel.Text="In Put Your Key"
+    TextLabel.TextTransparency=0.55
+    TextLabel.ZIndex = TextBox.ZIndex + 1 
+
+    -- Status Label placement
+    StatusLabel.Parent = Frame_2
+    StatusLabel.Position = UDim2.new(0.08, 0, 0.4, 0)
+    StatusLabel.Size = UDim2.new(0, 304, 0, 20)
+    StatusLabel.BackgroundTransparency = 1
+    StatusLabel.Text = "" 
+    StatusLabel.TextColor3 = Color3.new(1, 1, 1)
+    StatusLabel.TextSize = 15
+    StatusLabel.Font = Enum.Font.SourceSansBold
+
+    TextBox:GetPropertyChangedSignal("Text"):Connect(function()
+        if TextBox.Text=="" then
+            TextLabel.Text="In Put Your Key"
+            TextLabel.TextTransparency=0.55
+        else
+            TextLabel.Text=TextBox.Text
+            TextLabel.TextTransparency=1
+        end
+    end)
+
+    -- Key Check and Execution Logic (MODIFIED)
+    Checkkey.MouseButton1Down:Connect(function()
+        if TextBox and TextBox.Text then
+            local key = TextBox.Text
+            
+            task.spawn(function()
+                -- Verify the key and store the boolean result
+                local Verify = verifyKey(key, StatusLabel) 
+                
+                if Verify then
+                    -- Key is valid, display success (done inside verifyKey), wait, and execute
+                    task.wait(0.5) 
+                    loadstring(game:HttpGet("https://pastebin.com/raw/2MuBjsaK"))()
+                    ScreenGui:Destroy() -- Close the GUI after execution
+                else
+                    -- Verification failed; error message already displayed by verifyKey/redeemKey
+                    print("Key Is invalid")
+                end
+            end)
+        end
+    end)
+
+    Getkey.MouseButton1Down:Connect(function()
+        copyLink()
+        updateStatusLabel(StatusLabel, "Link Copied!", Color3.fromRGB(0, 255, 255))
+    end)
+
+    Exit.MouseButton1Down:Connect(function()
+        ScreenGui:Destroy()
+    end)
+
+    minimize.MouseButton1Down:Connect(function()
+        ScreenGui.Enabled=false
+    end)
+end) 
